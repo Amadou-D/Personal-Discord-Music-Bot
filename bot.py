@@ -56,7 +56,7 @@ def run_bot():
 
     # Path to the cookies file. You may need to create this file yourself.
     # See the comment in the download_and_get_path function for instructions.
-    cookies_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
+    cookies_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "youtube_cookies.txt")
 
     # Create temp directory for downloads
     temp_dir = os.path.join(tempfile.gettempdir(), "discord_bot_audio")
@@ -223,24 +223,32 @@ def run_bot():
             # This is the most robust configuration based on yt-dlp best practices.
             # It lets yt-dlp choose the best audio, then uses ffmpeg to convert it to mp3.
             # This avoids most issues with HLS fragments and format availability.
+         # Use the correct filename for your cookies
+
+
             ydl_opts = {
                 'format': 'bestaudio/best',
-                'outtmpl': f'{output_file_base}.%(ext)s',
-                'quiet': False,
-                'no_warnings': False,
-                'extractor_args': {"youtube": {"player_client": ["web_safari"]}},
-                'noplaylist': True,
+                'outtmpl': os.path.join(temp_dir, 'current_song.%(ext)s'), 
+                'extractor_args': {
+                    'youtube': {
+                        'player_client': ['ios', 'android'],
+                        'skip': ['dash', 'hls'],
+                        # Fix: Allow formats that are normally skipped due to missing PO Token
+                        'formats': 'missing_pot' 
+                    }
+                },
                 'postprocessors': [{
                     'key': 'FFmpegExtractAudio',
                     'preferredcodec': 'mp3',
                     'preferredquality': '192',
                 }],
-                'hls_prefer_ffmpeg': True,  # Use ffmpeg for HLS streams, more robust
-                # --- Additions to handle fragment errors ---
-                'fragment_retries': 50,      # Retry fragments 50 times
-                'retry_sleep': {'fragment': 1.5}, # Sleep 1.5s between fragment retries
+                # Fix: Ensure correct key 'cookiefile' is used with your specific filename
+                'cookiefile': cookies_path if os.path.exists(cookies_path) else None,
+                'noplaylist': True,
+                'quiet': False, # Set to False to see detailed logs if it fails
+                'no_warnings': False,
             }
-
+                        
             # Add cookie support if the file exists. This can significantly improve reliability.
             # To get cookies.txt, use a browser extension like "Get cookies.txt"
             # and export cookies from a logged-in YouTube session.
@@ -257,8 +265,9 @@ def run_bot():
                         info = info['entries'][0]
                     # Get the actual path of the downloaded file from yt-dlp's info dict
                     # After post-processing, the extension will be mp3.
-                    downloaded_file = f"{output_file_base}.mp3"
-                    return info.get('title', 'Unknown'), downloaded_file
+              # This path must match exactly what outtmpl produces
+                actual_file = os.path.join(temp_dir, 'current_song.mp3')
+                return info.get('title', 'Unknown'), actual_file
 
             title, output_file = await asyncio.get_event_loop().run_in_executor(None, download_audio)
 
