@@ -94,6 +94,16 @@ def run_bot():
             finally:
                 cleanup_audio_files(self.output_file_base)
 
+    class QueueItem:
+        def __init__(self, link):
+            self.link = link
+            self.url = None
+            self.title = None
+            self.audio_path = None
+            self.prefetch_task = None
+            self.removed = False
+            self.active = False
+
     intents = discord.Intents.default()
     intents.message_content = True
     intents.voice_states = True
@@ -103,6 +113,9 @@ def run_bot():
     queues = {}
     currently_playing = {}
     play_locks = {}
+    pending_queue_items = {}
+    PREFETCH_COUNT = 2
+    prefetch_semaphore = asyncio.Semaphore(1)
     youtube_base_url = 'https://www.youtube.com/'
     youtube_watch_url = youtube_base_url + 'watch?v='
 
@@ -169,7 +182,7 @@ def run_bot():
                 guild_id = before.channel.guild.id
                 print(f"Bot was disconnected from voice channel in guild {guild_id}.")
                 if guild_id in queues:
-                    queues[guild_id].clear()
+                    clear_queue_items(guild_id)
                     print(f"Cleared queue for guild {guild_id}.")
 
     # ------------------------------------------------------------------
@@ -188,7 +201,7 @@ def run_bot():
                 raise
 
         @staticmethod
-        async def download_and_get_path(url, ctx, cookies_file):
+        async def download_and_get_path(url, ctx, cookies_file, notify=True):
             """
             Download a song with yt-dlp and return (local_file_path, title).
             No forced player_client settings: yt-dlp picks the right clients itself.
@@ -197,7 +210,8 @@ def run_bot():
             unique_id = str(uuid.uuid4())
             output_file_base = os.path.join(temp_dir, unique_id)
 
-            await ctx.send("⏳ **Downloading...** This may take a moment.")
+            if notify:
+                await ctx.send("⏳ **Downloading...** This may take a moment.")
 
             ydl_opts = {
                 'format': 'bestaudio/best',
@@ -234,24 +248,26 @@ def run_bot():
 
             if os.path.exists(output_file) and os.path.getsize(output_file) > 1000:
                 print(f"Downloaded: {output_file} ({os.path.getsize(output_file)} bytes)")
-                try:
-                    await ctx.send("✅ **Download complete!**")
-                except Exception:
-                    cleanup_audio_files(output_file_base)
-                    raise
+                if notify:
+                    try:
+                        await ctx.send("✅ **Download complete!**")
+                    except Exception:
+                        cleanup_audio_files(output_file_base)
+                        raise
                 return output_file, title
             else:
                 cleanup_audio_files(output_file_base)
                 raise FileNotFoundError(f"Downloaded file not found or was empty for {url}")
 
-    async def resolve_link(ctx, link):
+    async def resolve_link(ctx, link, notify=True):
         """Turn a link or search query into (url, title)."""
         if link.startswith("https://youtu.be/"):
             video_id = link.split('/')[-1].split('?')[0]
             link = youtube_watch_url + video_id
 
         if youtube_base_url not in link:
-            await ctx.send(f"🔍 Searching for: `{link}`")
+            if notify:
+                await ctx.send(f"🔍 Searching for: `{link}`")
 
             ytdl = yt_dlp.YoutubeDL({
                 "default_search": "ytsearch",
@@ -267,42 +283,99 @@ def run_bot():
                 )
 
                 if not data or 'entries' not in data or not data['entries']:
-                    await ctx.send("❌ No results found for your search.")
+                    if notify:
+                        await ctx.send("❌ No results found for your search.")
                     return None, None
 
                 video_id = data['entries'][0]['id']
                 title = data['entries'][0].get('title', 'Unknown')
                 url = youtube_watch_url + video_id
-                await ctx.send(f"✅ Found: {title}")
+                if notify:
+                    await ctx.send(f"✅ Found: {title}")
                 return url, title
             except Exception as e:
                 print(f"Search error: {e}")
-                await ctx.send(f"❌ Error during search: {str(e)[:100]}...")
+                if notify:
+                    await ctx.send(f"❌ Error during search: {str(e)[:100]}...")
                 return None, None
 
         return link, None
 
+    async def prefetch_queue_item(ctx, guild_id, item):
+        async with prefetch_semaphore:
+            if item.removed or (item not in queues.get(guild_id, []) and not item.active):
+                return
+
+            try:
+                url, title = await resolve_link(ctx, item.link, notify=False)
+                if not url or item.removed:
+                    return
+
+                audio_path, downloaded_title = await AudioExtractor.download_and_get_path(
+                    url,
+                    ctx,
+                    cookies_path,
+                    notify=False,
+                )
+
+                if item.removed or (item not in queues.get(guild_id, []) and not item.active):
+                    cleanup_audio_files(os.path.splitext(audio_path)[0])
+                    return
+
+                item.url = url
+                item.title = title or downloaded_title
+                item.audio_path = audio_path
+                print(f"Prefetched queued audio: {audio_path}")
+            except Exception as e:
+                print(f"Could not prefetch queued song {item.link}: {e}")
+
+    def prefetch_queue(guild_id, ctx):
+        if compatibility_mode.get(guild_id, False):
+            return
+
+        for item in queues.get(guild_id, [])[:PREFETCH_COUNT]:
+            if item.prefetch_task is None:
+                item.prefetch_task = asyncio.create_task(
+                    prefetch_queue_item(ctx, guild_id, item)
+                )
+
+    def clear_queue_items(guild_id):
+        items = queues.get(guild_id, [])
+        items_to_clear = list(items)
+        items.clear()
+
+        pending_item = pending_queue_items.get(guild_id)
+        if pending_item is not None:
+            items_to_clear.append(pending_item)
+
+        for item in items_to_clear:
+            item.removed = True
+            if item.audio_path:
+                cleanup_audio_files(os.path.splitext(item.audio_path)[0])
+                item.audio_path = None
+
     # ------------------------------------------------------------------
     # Playback
     # ------------------------------------------------------------------
-    async def play_audio(ctx, url, title=None):
+    async def play_audio(ctx, url, title=None, audio_path=None):
         guild_id = ctx.guild.id
         voice_client = discord.utils.get(client.voice_clients, guild=ctx.guild)
 
         if not voice_client or not voice_client.is_connected():
             await ctx.send("❌ Lost voice connection before playback. Please try again.")
-            if guild_id in queues:
-                queues[guild_id].clear()
+            if audio_path:
+                cleanup_audio_files(os.path.splitext(audio_path)[0])
+            clear_queue_items(guild_id)
             return
 
         # Download step: if it fails, skip to the next song instead of disconnecting
-        try:
-            audio_path, audio_title = await AudioExtractor.get_audio_url(url, ctx)
-        except Exception:
-            asyncio.create_task(play_next(ctx))
-            return
-
-        title = title or audio_title
+        if audio_path is None:
+            try:
+                audio_path, audio_title = await AudioExtractor.get_audio_url(url, ctx)
+            except Exception:
+                asyncio.create_task(play_next(ctx))
+                return
+            title = title or audio_title
 
         source = None
         playback_started = False
@@ -358,9 +431,9 @@ def run_bot():
 
         if guild_id in compatibility_mode and compatibility_mode[guild_id]:
             if guild_id in queues and queues[guild_id]:
-                next_link = queues[guild_id].pop(0)
+                next_item = queues[guild_id].pop(0)
                 await ctx.send("▶️ Processing next song in compatibility queue...")
-                await play(ctx, link=next_link)
+                await play(ctx, link=next_item.link)
             else:
                 await ctx.send("✅ Compatibility queue finished.")
                 if guild_id in currently_playing:
@@ -378,12 +451,44 @@ def run_bot():
 
             try:
                 if guild_id in queues and queues[guild_id]:
-                    next_link = queues[guild_id].pop(0)
-                    url, title = await resolve_link(ctx, next_link)
-                    if url:
-                        await play_audio(ctx, url, title=title)
-                    else:
-                        asyncio.create_task(play_next(ctx))
+                    item = queues[guild_id].pop(0)
+                    item.active = True
+                    pending_queue_items[guild_id] = item
+                    prefetch_queue(guild_id, ctx)
+
+                    try:
+                        if item.prefetch_task is not None:
+                            if not item.prefetch_task.done():
+                                await ctx.send("⏳ Preparing the next queued song...")
+                            await item.prefetch_task
+
+                        if item.removed:
+                            return
+
+                        if item.audio_path and os.path.exists(item.audio_path):
+                            url = item.url or item.link
+                            title = item.title
+                            audio_path = item.audio_path
+                        else:
+                            url, title = await resolve_link(ctx, item.link)
+                            if not url:
+                                asyncio.create_task(play_next(ctx))
+                                return
+                            if item.removed:
+                                return
+
+                            audio_path, downloaded_title = await AudioExtractor.get_audio_url(url, ctx)
+                            title = title or downloaded_title
+
+                        if item.removed:
+                            cleanup_audio_files(os.path.splitext(audio_path)[0])
+                            return
+
+                        pending_queue_items.pop(guild_id, None)
+                        await play_audio(ctx, url, title=title, audio_path=audio_path)
+                    finally:
+                        if pending_queue_items.get(guild_id) is item:
+                            pending_queue_items.pop(guild_id, None)
                 else:
                     await ctx.send("Queue is empty. Add more songs with `.play [link/search]`")
                     await ctx.send("Bot will automatically disconnect when left alone in the channel.")
@@ -409,7 +514,7 @@ def run_bot():
                     queues[guild_id] = []
 
                 if guild_id in currently_playing and currently_playing[guild_id].get('is_playing'):
-                    queues[guild_id].append(link)
+                    queues[guild_id].append(QueueItem(link))
                     await ctx.send(f"➕ Added to compatibility queue: `{link}`")
                     return
 
@@ -501,7 +606,8 @@ def run_bot():
                 queues[ctx.guild.id] = []
 
             if voice_client.is_playing() or voice_client.is_paused() or queues[ctx.guild.id]:
-                queues[ctx.guild.id].append(link)
+                queues[ctx.guild.id].append(QueueItem(link))
+                prefetch_queue(ctx.guild.id, ctx)
                 await ctx.send(f"➕ Added to queue: `{link}`")
                 return
 
@@ -532,7 +638,7 @@ def run_bot():
     @client.command(name="clear_queue")
     async def clear_queue(ctx):
         if ctx.guild.id in queues:
-            queues[ctx.guild.id].clear()
+            clear_queue_items(ctx.guild.id)
             await ctx.send("🗑️ Queue cleared!")
         else:
             await ctx.send("ℹ️ There is no queue to clear")
@@ -545,12 +651,16 @@ def run_bot():
             return
 
         queue_msg = "📋 **Current Queue:**\n"
-        for i, link in enumerate(queues[ctx.guild.id], 1):
+        for i, item in enumerate(queues[ctx.guild.id], 1):
+            link = item.link
             if youtube_base_url in link:
                 video_id = link.split('=')[-1]
-                queue_msg += f"{i}. https://youtu.be/{video_id}\n"
+                queue_msg += f"{i}. https://youtu.be/{video_id}"
             else:
-                queue_msg += f"{i}. {link}\n"
+                queue_msg += f"{i}. {link}"
+            if item.audio_path and os.path.exists(item.audio_path):
+                queue_msg += " ✅ ready"
+            queue_msg += "\n"
 
         if len(queue_msg) > 1900:
             queue_msg = queue_msg[:1900] + "...\n(Queue too long to display fully)"
@@ -595,8 +705,7 @@ def run_bot():
     async def stop(ctx):
         guild_id = ctx.guild.id
         if guild_id in compatibility_mode and compatibility_mode[guild_id]:
-            if guild_id in queues:
-                queues[guild_id].clear()
+            clear_queue_items(guild_id)
             if guild_id in currently_playing:
                 del currently_playing[guild_id]
             await ctx.send("⏹️ Stopped and cleared compatibility queue.")
@@ -604,10 +713,12 @@ def run_bot():
         voice_client = discord.utils.get(client.voice_clients, guild=ctx.guild)
         try:
             if voice_client and (voice_client.is_playing() or voice_client.is_paused()):
-                if ctx.guild.id in queues:
-                    queues[ctx.guild.id].clear()
+                clear_queue_items(guild_id)
                 voice_client.stop()
                 await ctx.send("⏹️ Stopped playback and cleared the queue.")
+            elif guild_id in pending_queue_items or queues.get(guild_id):
+                clear_queue_items(guild_id)
+                await ctx.send("⏹️ Stopped preparing songs and cleared the queue.")
             else:
                 await ctx.send("ℹ️ Nothing is playing right now.")
         except Exception as e:
@@ -618,8 +729,7 @@ def run_bot():
     async def leave(ctx):
         guild_id = ctx.guild.id
         if guild_id in compatibility_mode and compatibility_mode[guild_id]:
-            if guild_id in queues:
-                queues[guild_id].clear()
+            clear_queue_items(guild_id)
             if guild_id in currently_playing:
                 del currently_playing[guild_id]
             await ctx.send("👋 Cleared compatibility queue. I was never in a voice channel.")
@@ -627,8 +737,7 @@ def run_bot():
         voice_client = discord.utils.get(client.voice_clients, guild=ctx.guild)
         try:
             if voice_client and voice_client.is_connected():
-                if ctx.guild.id in queues:
-                    queues[ctx.guild.id].clear()
+                clear_queue_items(guild_id)
                 await voice_client.disconnect()
                 await ctx.send("👋 Disconnected from voice channel.")
             else:
@@ -651,6 +760,14 @@ def run_bot():
             if voice_client and voice_client.is_playing():
                 voice_client.stop()  # the 'after' callback triggers play_next
                 await ctx.send("⏭️ Skipped the current song.")
+            elif guild_id in pending_queue_items:
+                item = pending_queue_items[guild_id]
+                item.removed = True
+                if item.audio_path:
+                    cleanup_audio_files(os.path.splitext(item.audio_path)[0])
+                    item.audio_path = None
+                asyncio.create_task(play_next(ctx))
+                await ctx.send("⏭️ Skipped the song that was still preparing.")
             else:
                 await ctx.send("ℹ️ Nothing is playing right now.")
         except Exception as e:
@@ -839,7 +956,7 @@ def run_bot():
                 if len(vc.channel.members) == 1:
                     print(f"Bot is alone in {vc.channel}. Disconnecting.")
                     if vc.guild.id in queues:
-                        queues[vc.guild.id].clear()
+                        clear_queue_items(vc.guild.id)
                     await vc.disconnect()
         except Exception as e:
             print(f"Error in check_voice_activity: {e}")

@@ -59,6 +59,7 @@ python main.py
 
 ✅ Supports YouTube videos & playlists
 ✅ Plays high-quality audio in voice channels
+✅ Prefetches up to two queued songs to reduce gaps between tracks
 ✅ Uses cookies to bypass restrictions
 ✅ Easy setup with environment variables
 🛠 Troubleshooting
