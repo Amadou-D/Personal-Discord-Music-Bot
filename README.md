@@ -15,11 +15,11 @@ Some videos require authentication to be played properly. To avoid restrictions,
     Use cookies from an incognito session (logged in).
     Read more here: (https://github.com/yt-dlp/yt-dlp/wiki/FAQ) 
 
-3. Install Dependencies
+3. Install Python Dependencies
 
-Make sure you have Node.js installed, then run:
+From the project directory, run:
 
-npm install
+    python -m pip install -r requirements.txt
 
 4. Configure the Bot
 
@@ -33,7 +33,7 @@ YOUTUBE_COOKIES=your-cookie-string-here
         Make sure you have the following:
             main.py (your bot script).
             .env file (with your bot token).
-            requirements.txt (optional, if you have a list of dependencies).
+            requirements.txt (included).
         Your .env file should contain the line:
 
     DISCORD_TOKEN=your-bot-token-here
