@@ -1,5 +1,6 @@
 import discord
 from discord.ext import commands, tasks
+import atexit
 import os
 import asyncio
 import yt_dlp
@@ -62,6 +63,36 @@ def run_bot():
             print(f"Error cleaning temp directory: {e}")
 
     cleanup_temp_files()
+    atexit.register(cleanup_temp_files)
+
+    def cleanup_audio_files(output_file_base):
+        prefix = os.path.basename(output_file_base) + "."
+        try:
+            files = os.listdir(temp_dir)
+        except OSError as e:
+            print(f"Error listing audio files for {output_file_base}: {e}")
+            return
+
+        for file in files:
+            if file.startswith(prefix):
+                file_path = os.path.join(temp_dir, file)
+                if os.path.isfile(file_path):
+                    try:
+                        os.unlink(file_path)
+                        print(f"Deleted temporary audio file: {file_path}")
+                    except OSError as e:
+                        print(f"Error deleting audio file {file_path}: {e}")
+
+    class TempFileAudioSource(discord.PCMVolumeTransformer):
+        def __init__(self, source, output_file_base):
+            super().__init__(source, volume=0.15)
+            self.output_file_base = output_file_base
+
+        def cleanup(self):
+            try:
+                super().cleanup()
+            finally:
+                cleanup_audio_files(self.output_file_base)
 
     intents = discord.Intents.default()
     intents.message_content = True
@@ -71,6 +102,7 @@ def run_bot():
 
     queues = {}
     currently_playing = {}
+    play_locks = {}
     youtube_base_url = 'https://www.youtube.com/'
     youtube_watch_url = youtube_base_url + 'watch?v='
 
@@ -188,21 +220,28 @@ def run_bot():
                 print("No cookies file found. Downloads may be less reliable.")
 
             def download_audio():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    if 'entries' in info:
-                        info = info['entries'][0]
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                        if 'entries' in info:
+                            info = info['entries'][0]
+                except Exception:
+                    cleanup_audio_files(output_file_base)
+                    raise
                 return info.get('title', 'Unknown'), output_file_base + '.mp3'
 
             title, output_file = await asyncio.get_running_loop().run_in_executor(None, download_audio)
 
             if os.path.exists(output_file) and os.path.getsize(output_file) > 1000:
                 print(f"Downloaded: {output_file} ({os.path.getsize(output_file)} bytes)")
-                await ctx.send("✅ **Download complete!**")
+                try:
+                    await ctx.send("✅ **Download complete!**")
+                except Exception:
+                    cleanup_audio_files(output_file_base)
+                    raise
                 return output_file, title
             else:
-                if os.path.exists(output_file):
-                    os.unlink(output_file)
+                cleanup_audio_files(output_file_base)
                 raise FileNotFoundError(f"Downloaded file not found or was empty for {url}")
 
     async def resolve_link(ctx, link):
@@ -260,11 +299,13 @@ def run_bot():
         try:
             audio_path, audio_title = await AudioExtractor.get_audio_url(url, ctx)
         except Exception:
-            await play_next(ctx)
+            asyncio.create_task(play_next(ctx))
             return
 
         title = title or audio_title
 
+        source = None
+        playback_started = False
         try:
             print(f"Playing local file: {audio_path}")
 
@@ -277,21 +318,22 @@ def run_bot():
             def after_playing(error):
                 if error:
                     print(f"Playback error: {error}")
-                try:
-                    if os.path.exists(audio_path):
-                        os.unlink(audio_path)
-                        print(f"Deleted file: {audio_path}")
-                except Exception as e:
-                    print(f"Error deleting file: {e}")
-
                 asyncio.run_coroutine_threadsafe(play_next(ctx), client.loop)
 
-            source = discord.PCMVolumeTransformer(source, volume=0.15)
+            source = TempFileAudioSource(source, os.path.splitext(audio_path)[0])
             voice_client.play(source, after=after_playing)
+            playback_started = True
             await ctx.send(f"▶️ Now playing: **{title}**")
 
         except Exception as e:
             print(f"Error in play_audio: {e}")
+            if not playback_started:
+                if source is not None:
+                    try:
+                        source.cleanup()
+                    except Exception as cleanup_error:
+                        print(f"Error closing audio source: {cleanup_error}")
+                cleanup_audio_files(os.path.splitext(audio_path)[0])
             await handle_playback_error(ctx, e)
 
     async def handle_playback_error(ctx, error):
@@ -325,29 +367,33 @@ def run_bot():
                     del currently_playing[guild_id]
             return
 
-        voice_client = discord.utils.get(client.voice_clients, guild=ctx.guild)
-        if not voice_client or not voice_client.is_connected() or voice_client.is_playing() or voice_client.is_paused():
-            return
+        lock = play_locks.get(guild_id)
+        if lock is None:
+            lock = play_locks[guild_id] = asyncio.Lock()
 
-        try:
-            if guild_id in queues and queues[guild_id]:
-                next_link = queues[guild_id].pop(0)
-                url, title = await resolve_link(ctx, next_link)
-                if url:
-                    await play_audio(ctx, url, title=title)
+        async with lock:
+            voice_client = discord.utils.get(client.voice_clients, guild=ctx.guild)
+            if not voice_client or not voice_client.is_connected() or voice_client.is_playing() or voice_client.is_paused():
+                return
+
+            try:
+                if guild_id in queues and queues[guild_id]:
+                    next_link = queues[guild_id].pop(0)
+                    url, title = await resolve_link(ctx, next_link)
+                    if url:
+                        await play_audio(ctx, url, title=title)
+                    else:
+                        asyncio.create_task(play_next(ctx))
                 else:
-                    await play_next(ctx)
-            else:
-                await ctx.send("Queue is empty. Add more songs with `.play [link/search]`")
-                await ctx.send("Bot will automatically disconnect when left alone in the channel.")
-        except Exception as e:
-            print(f"Error in play_next: {e}")
+                    await ctx.send("Queue is empty. Add more songs with `.play [link/search]`")
+                    await ctx.send("Bot will automatically disconnect when left alone in the channel.")
+            except Exception as e:
+                print(f"Error in play_next: {e}")
 
     # ------------------------------------------------------------------
     # Commands
     # ------------------------------------------------------------------
-    @client.command(name="play")
-    async def play(ctx, *, link):
+    async def process_play_command(ctx, *, link):
         try:
             guild_id = ctx.guild.id
 
@@ -454,7 +500,7 @@ def run_bot():
             if ctx.guild.id not in queues:
                 queues[ctx.guild.id] = []
 
-            if voice_client.is_playing() or voice_client.is_paused():
+            if voice_client.is_playing() or voice_client.is_paused() or queues[ctx.guild.id]:
                 queues[ctx.guild.id].append(link)
                 await ctx.send(f"➕ Added to queue: `{link}`")
                 return
@@ -468,6 +514,20 @@ def run_bot():
         except Exception as e:
             print(f"Error in play command: {e}")
             await ctx.send(f'❌ An unexpected error occurred: {str(e)[:100]}...')
+
+    @client.command(name="play")
+    async def play(ctx, *, link):
+        guild_id = ctx.guild.id
+        if guild_id in compatibility_mode and compatibility_mode[guild_id]:
+            await process_play_command(ctx, link=link)
+            return
+
+        lock = play_locks.get(guild_id)
+        if lock is None:
+            lock = play_locks[guild_id] = asyncio.Lock()
+
+        async with lock:
+            await process_play_command(ctx, link=link)
 
     @client.command(name="clear_queue")
     async def clear_queue(ctx):
